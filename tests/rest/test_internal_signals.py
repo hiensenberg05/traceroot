@@ -6,7 +6,9 @@ ClickHouse when the endpoints were written.
 """
 
 import json
+import sys
 from datetime import UTC, datetime
+from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
@@ -345,12 +347,73 @@ class TestUnsettledRuns:
             assert resp.status_code == 422
 
 
+class TestLocalSignalEmbeddings:
+    def test_embeds_texts_using_cached_local_model(self, client, mock_ch, monkeypatch):
+        constructor_calls = []
+
+        class FakeEmbedder:
+            def __init__(self):
+                constructor_calls.append(self)
+                self.calls = []
+
+            def embed(self, texts):
+                self.calls.append(list(texts))
+                return [[0.1, 0.2, 0.3] for _ in texts]
+
+        fake_fastembed = ModuleType("fastembed")
+        fake_fastembed.TextEmbedding = FakeEmbedder
+        monkeypatch.setitem(sys.modules, "fastembed", fake_fastembed)
+        monkeypatch.setattr("rest.routers.internal.signals._EMBEDDERS", {})
+
+        for texts in (["timeout calling inventory service", "db deadlock"], ["second request"]):
+            resp = client.post(
+                f"{BASE}/embeddings",
+                json={"texts": texts},
+                headers=HEADERS,
+            )
+            assert resp.status_code == 200
+            assert resp.json() == {
+                "model": "sentence-transformers/all-MiniLM-L6-v2",
+                "dimensions": 3,
+                "vectors": [[0.1, 0.2, 0.3] for _ in texts],
+            }
+
+        assert len(constructor_calls) == 1
+        assert constructor_calls[0].calls == [
+            ["timeout calling inventory service", "db deadlock"],
+            ["second request"],
+        ]
+        mock_ch.query.assert_not_called()
+
+    def test_rejects_empty_or_oversized_batches(self, client):
+        for texts in ([], ["x"] * 101):
+            resp = client.post(f"{BASE}/embeddings", json={"texts": texts}, headers=HEADERS)
+            assert resp.status_code == 422
+
+    def test_rejects_an_oversized_text_instead_of_truncating_it(self, client):
+        resp = client.post(
+            f"{BASE}/embeddings",
+            json={"texts": ["x" * 8001]},
+            headers=HEADERS,
+        )
+        assert resp.status_code == 422
+
+    def test_rejects_oversized_body_before_embedding_validation(self, client):
+        resp = client.post(
+            f"{BASE}/embeddings",
+            content='{"texts":["' + ("x" * 1_000_001) + '"]}',
+            headers={**HEADERS, "content-type": "application/json"},
+        )
+        assert resp.status_code == 413
+
+
 def test_every_signal_route_requires_the_secret(client):
     for method, path in [
         ("get", f"{BASE}/waiting-hits?project_id=p&detector_id=d&since_ms=0"),
         ("post", f"{BASE}/assignments"),
         ("post", f"{BASE}/reassign"),
         ("post", f"{BASE}/unsettled-runs"),
+        ("post", f"{BASE}/embeddings"),
     ]:
         resp = getattr(client, method)(path, headers={"X-Internal-Secret": "wrong"})
         assert resp.status_code in (401, 403), path

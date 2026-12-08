@@ -18,6 +18,7 @@ const core = vi.hoisted(() => ({
   signalCountsByDetector: vi.fn(),
   signalIdsForTraces: vi.fn(),
   signalsKeyConfigured: vi.fn(),
+  signalsGroupingConfigured: vi.fn(async () => false),
   writeAudit: vi.fn(),
   requireAuth: vi.fn(),
   requireProjectAccess: vi.fn(),
@@ -47,6 +48,7 @@ vi.mock("@traceroot/core/signals", async (importOriginal) => {
     signalCountsByDetector: core.signalCountsByDetector,
     signalIdsForTraces: core.signalIdsForTraces,
     signalsKeyConfigured: core.signalsKeyConfigured,
+    signalsGroupingConfigured: core.signalsGroupingConfigured,
   };
 });
 vi.mock("@/lib/write-services/audit", () => ({ writeAudit: core.writeAudit }));
@@ -561,6 +563,21 @@ describe("reads", () => {
     const res = await handleSignalSetup(req(), params({ projectId: "p1" }));
     expect(await res.json()).toEqual({ ...setup, grouping: false });
     expect(core.signalSetup).toHaveBeenCalledWith(expect.anything(), "p1");
+  });
+
+  it("reports grouping when the workspace has a BYOK provider and no system key", async () => {
+    const setup = {
+      signalCount: 0,
+      detectorCount: 2,
+      signalDetectorCount: 1,
+      sampledSignalDetectorCount: 0,
+    };
+    core.signalSetup.mockResolvedValue(setup);
+    core.signalsKeyConfigured.mockReturnValue(false);
+    core.signalsGroupingConfigured.mockResolvedValueOnce(true);
+    const res = await handleSignalSetup(req(), params({ projectId: "p1" }));
+    expect(await res.json()).toEqual({ ...setup, grouping: true });
+    expect(core.signalsGroupingConfigured).toHaveBeenCalledWith(expect.anything(), "w1");
   });
 
   it("returns each detector's signal count, for project members only", async () => {

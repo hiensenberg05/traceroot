@@ -268,6 +268,13 @@ describe("enqueueSignalHits", () => {
     expect(await enqueueSignalHits(params)).toBe(0);
     expect(mockAdd).not.toHaveBeenCalled();
   });
+
+  it("enqueues when a non-OpenAI system key (e.g. ANTHROPIC_API_KEY) is set", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
+    expect(await enqueueSignalHits(params)).toBe(2);
+    expect(mockAdd.mock.calls.map((c) => c[2].jobId)).toEqual(["assign:p1:on", "assign:p1:also"]);
+  });
 });
 
 describe("partitionsToSweep", () => {
@@ -385,6 +392,7 @@ describe("sweepPartitions", () => {
       expect.objectContaining({ tag: "prisma" }),
       expect.anything(),
       T0,
+      expect.any(Function),
     );
     expect(mockSweepDigests).toHaveBeenCalledWith(expect.objectContaining({ tag: "prisma" }), T0);
     expect(mockAdd).toHaveBeenCalledWith(
@@ -534,8 +542,13 @@ describe("pending copy recovery", () => {
       { projectId: "p1", detectorId: "d1" },
       expect.objectContaining({ delay: 0 }),
     );
-    expect(mockSweepRcas).not.toHaveBeenCalled();
-    expect(mockSweepDigests).not.toHaveBeenCalled();
+    expect(mockSweepRcas).toHaveBeenCalledWith(
+      expect.objectContaining({ tag: "prisma" }),
+      expect.anything(),
+      T0,
+      expect.any(Function),
+    );
+    expect(mockSweepDigests).toHaveBeenCalledWith(expect.objectContaining({ tag: "prisma" }), T0);
   });
 });
 

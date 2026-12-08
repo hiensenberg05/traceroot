@@ -12,7 +12,7 @@ import {
   ROUND_MAX_MS,
   SHORTLIST_SIZE,
   WAITING_LOOKBACK_MS,
-  signalsAvailable,
+  anySignalsAvailable,
 } from "./config.js";
 import { decide } from "./decide.js";
 import type { EmbeddingResult } from "./embedding.js";
@@ -60,7 +60,25 @@ async function followMoves(db: Pick<PrismaClient, "signalHit">, batch: Assignmen
 export type RoundDb = Pick<
   PrismaClient,
   "$transaction" | "detector" | "signal" | "signalHit" | "aIMessage"
->;
+> &
+  Partial<Pick<PrismaClient, "modelProvider">>;
+
+export interface RoundModelContext {
+  workspaceId: string;
+  projectId: string;
+  detector: {
+    name: string;
+    owner: string;
+    detectionModel?: string | null;
+    detectionProvider?: string | null;
+    detectionSource?: string | null;
+  };
+  project: {
+    rcaModel?: string | null;
+    rcaProvider?: string | null;
+    rcaSource?: string | null;
+  };
+}
 
 /** Per-hit counts of unusable answers, so a hit that keeps getting them is eventually given up. */
 export interface HitFailures {
@@ -81,9 +99,12 @@ export interface RoundDeps {
   startRcas(projectId: string, findingIds: string[]): Promise<number>;
   /** Enqueue the project's signal digest after a round that changed signals. */
   enqueueDigest(projectId: string): Promise<void>;
-  embed(texts: string[]): Promise<EmbeddingResult>;
+  embed(
+    texts: string[],
+    context?: { workspaceId: string },
+  ): Promise<EmbeddingResult & { model?: string; provider?: string; isByok?: boolean }>;
   /** Model clients for one round; every call's usage is pushed to `usage`. */
-  models(usage: ModelUsage[]): Promise<AssignmentModels>;
+  models(usage: ModelUsage[], context?: RoundModelContext): Promise<AssignmentModels>;
   now(): number;
 }
 
@@ -113,7 +134,10 @@ export interface RoundStats {
   readAt: number;
 }
 
-type PoolEntry = Omit<Candidate, "label"> & { anchorEmbedding: number[] };
+type PoolEntry = Omit<Candidate, "label"> & {
+  anchorEmbedding: number[];
+  anchorEmbeddingModel: string | null;
+};
 
 function toWaitingHit(row: WaitingHitRow, projectId: string, detectorId: string): WaitingHit {
   const seenAt = new Date(row.timestamp_ms);
@@ -192,17 +216,30 @@ export async function runAssignmentRound(
     select: {
       name: true,
       owner: true,
+      detectionModel: true,
+      detectionProvider: true,
+      detectionSource: true,
       enableSignals: true,
       enableRca: true,
       signalsEnabledAt: true,
-      project: { select: { workspaceId: true } },
+      project: {
+        select: {
+          workspaceId: true,
+          rcaModel: true,
+          rcaProvider: true,
+          rcaSource: true,
+        },
+      },
     },
   });
+  const keyAvailable = detector
+    ? await anySignalsAvailable(db, detector.project.workspaceId)
+    : false;
   stats.skipped = !detector
     ? "detector-deleted"
     : !detector.enableSignals
       ? "signals-off"
-      : !signalsAvailable()
+      : !keyAvailable
         ? "no-key"
         : undefined;
   if (stats.skipped || !detector) {
@@ -276,6 +313,7 @@ export async function runAssignmentRound(
 
     const modelHits = waiting.filter((h) => !h.groupKey && !recorded.has(h.runId));
     const vectors = new Map<string, number[]>();
+    const vectorModels = new Map<string, string>();
     // Embed in chunks as the round reaches them, so hits left for the next
     // round are not embedded twice.
     const vectorFor = async (hit: WaitingHit): Promise<number[]> => {
@@ -283,19 +321,32 @@ export async function runAssignmentRound(
       if (cached) return cached;
       const start = modelHits.indexOf(hit);
       const chunk = modelHits.slice(start, start + EMBED_CHUNK);
-      const embedded = await deps.embed(chunk.map((h) => embeddingText(h.summary, h.data)));
+      const embedded = await deps.embed(
+        chunk.map((h) => embeddingText(h.summary, h.data)),
+        { workspaceId },
+      );
       usage.push({
-        model: EMBEDDING_MODEL,
-        provider: "openai",
-        isByok: false,
+        model: embedded.model ?? EMBEDDING_MODEL,
+        provider: embedded.provider ?? "openai",
+        isByok: embedded.isByok ?? false,
         inputTokens: embedded.inputTokens,
         outputTokens: 0,
         cost: 0,
       });
-      chunk.forEach((h, i) => vectors.set(h.runId, embedded.vectors[i]));
+      const targetModel = `${embedded.provider ?? "openai"}:${embedded.model ?? EMBEDDING_MODEL}`;
+      chunk.forEach((h, i) => {
+        vectors.set(h.runId, embedded.vectors[i]);
+        vectorModels.set(h.runId, targetModel);
+      });
       return vectors.get(hit.runId)!;
     };
     let models: AssignmentModels | null = null;
+    const modelContext: RoundModelContext = {
+      workspaceId,
+      projectId,
+      detector,
+      project: detector.project,
+    };
 
     // Every model-assigned signal in the partition, dismissed and resolved included.
     const pool: PoolEntry[] = (
@@ -309,6 +360,7 @@ export async function runAssignmentRound(
           criteriaVersion: true,
           anchorText: true,
           anchorEmbedding: true,
+          anchorEmbeddingModel: true,
           status: true,
           hitCount: true,
         },
@@ -324,6 +376,7 @@ export async function runAssignmentRound(
       hitCount: s.hitCount,
       criteriaVersion: s.criteriaVersion,
       anchorEmbedding: s.anchorEmbedding,
+      anchorEmbeddingModel: s.anchorEmbeddingModel,
     }));
 
     const assignOne = async (hit: WaitingHit): Promise<void> => {
@@ -339,7 +392,41 @@ export async function runAssignmentRound(
       } else {
         vector = await vectorFor(hit);
         const material = hitMaterial(detector.name, hit.summary, hit.data);
-        models ??= await deps.models(usage);
+        models ??= await deps.models(usage, modelContext);
+        const targetModel = vectorModels.get(hit.runId)!;
+        // Re-embed anchors created under another model (including same-dimension
+        // models) and persist their target identity so later rounds do not repeat it.
+        const mismatched =
+          vector.length > 0 && pool.length > SHORTLIST_SIZE
+            ? pool.filter((p) => p.anchorEmbeddingModel !== targetModel && p.example)
+            : [];
+        if (mismatched.length > 0) {
+          const reembedded = await deps.embed(
+            mismatched.map((p) => p.example),
+            { workspaceId },
+          );
+          usage.push({
+            model: reembedded.model ?? EMBEDDING_MODEL,
+            provider: reembedded.provider ?? "openai",
+            isByok: reembedded.isByok ?? false,
+            inputTokens: reembedded.inputTokens,
+            outputTokens: 0,
+            cost: 0,
+          });
+          for (const [idx, p] of mismatched.entries()) {
+            const vector = reembedded.vectors[idx] ?? [];
+            if (vector.length === 0) throw new Error(`empty re-embedding for signal ${p.signalId}`);
+            await db.signal.update({
+              where: { id: p.signalId },
+              data: {
+                anchorEmbedding: vector,
+                anchorEmbeddingModel: `${reembedded.provider ?? "openai"}:${reembedded.model ?? EMBEDDING_MODEL}`,
+              },
+            });
+            p.anchorEmbedding = vector;
+            p.anchorEmbeddingModel = `${reembedded.provider ?? "openai"}:${reembedded.model ?? EMBEDDING_MODEL}`;
+          }
+        }
         const candidates = shortlist(vector, pool, SHORTLIST_SIZE).map((p, i) => ({
           ...p,
           label: `s${i + 1}`,
@@ -365,6 +452,7 @@ export async function runAssignmentRound(
                 signal: decision.signal,
                 anchorText: material,
                 anchorEmbedding: vector,
+                anchorEmbeddingModel: targetModel,
                 validated: decision.validated,
               };
       }
@@ -521,6 +609,7 @@ function updatePool(
       hitCount: 1,
       criteriaVersion: 1,
       anchorEmbedding: vector,
+      anchorEmbeddingModel: placement.anchorEmbeddingModel,
     });
     return;
   }
@@ -563,7 +652,7 @@ async function recordUsage(db: RoundDb, workspaceId: string, usage: ModelUsage[]
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
         cost:
-          u.cost > 0
+          u.cost > 0 || u.provider === "local"
             ? u.cost
             : await calculateCost(u.model, u.inputTokens, u.outputTokens).catch(() => 0),
       })),

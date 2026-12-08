@@ -1,3 +1,6 @@
+import { SYSTEM_MODELS } from "@traceroot/core/llm-providers";
+import { fetchProviderConfig } from "@traceroot/core/model-resolver";
+
 /**
  * Settings for signal assignment. The shortlist size and the Jev acceptance
  * threshold come from the synthetic-corpus benchmark and are re-checked by the
@@ -90,10 +93,15 @@ export const CHAT_TIMEOUT_MS = 45_000;
 export const JEV_TIMEOUT_MS = 20_000;
 export const BACKEND_TIMEOUT_MS = 30_000;
 
+/** Default local Sentence Transformer model (fastembed ONNX) when no external embedding key resolves. */
+export const DEFAULT_LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2";
+/** Gemini native embedding default when using a Google key without an OpenAI key. */
+export const GEMINI_EMBEDDING_MODEL = "text-embedding-004";
+
 /**
- * The OpenAI key signals run on. Without it the feature is off for every
- * detector: no grouping, no RCA and no notifications, as if each detector's
- * switch were off.
+ * The OpenAI key signals historically used for OpenAI embeddings & gpt-5.6-luna.
+ * Returns null when absent; multi-provider signal resolution checks BYOK and
+ * other configured system keys via `signalsAvailable` / `provider-resolver`.
  */
 export function signalsApiKey(): string | null {
   const key = process.env.OPENAI_API_KEY?.trim();
@@ -101,7 +109,73 @@ export function signalsApiKey(): string | null {
 }
 
 export function signalsAvailable(): boolean {
-  return signalsApiKey() !== null;
+  const override = Boolean(
+    process.env.SIGNALS_CHAT_MODEL?.trim() &&
+    (process.env.SIGNALS_CHAT_API_KEY?.trim() || process.env.SIGNALS_CHAT_PROVIDER?.trim()),
+  );
+  return (
+    override ||
+    Boolean(managedJevKey()) ||
+    SYSTEM_MODELS.some((p) => Boolean(process.env[p.envVar]?.trim()))
+  );
+}
+
+/**
+ * Check whether signals can run for `workspaceId` (or anywhere in the deployment
+ * when `workspaceId` is omitted): true if any supported system LLM key is set, or
+ * if Postgres holds an enabled BYOK modelProvider row.
+ */
+export async function anySignalsAvailable(
+  db?: {
+    modelProvider?: {
+      findMany(args: {
+        where: { workspaceId?: string; enabled: boolean };
+        select: { workspaceId: true; provider: true; adapter: true };
+      }): Promise<Array<{ workspaceId: string; provider: string; adapter: string }>>;
+    };
+  },
+  workspaceId?: string,
+): Promise<boolean> {
+  if (signalsAvailable()) return true;
+  if (!db?.modelProvider) return false;
+  const rows = await db.modelProvider.findMany({
+    where: workspaceId ? { workspaceId, enabled: true } : { enabled: true },
+    select: { workspaceId: true, provider: true, adapter: true },
+  });
+  for (const row of rows) {
+    if (row.adapter === "typesafe") continue;
+    if (await fetchProviderConfig(row.workspaceId, row.provider)) return true;
+  }
+  return false;
+}
+
+export async function anySignalsAvailableForProject(
+  db:
+    | {
+        project?: {
+          findFirst(args: {
+            where: { id: string };
+            select: { workspaceId: true };
+          }): Promise<{ workspaceId: string } | null>;
+        };
+        modelProvider?: {
+          findMany(args: {
+            where: { workspaceId?: string; enabled: boolean };
+            select: { workspaceId: true; provider: true; adapter: true };
+          }): Promise<Array<{ workspaceId: string; provider: string; adapter: string }>>;
+        };
+      }
+    | undefined,
+  projectId: string,
+): Promise<boolean> {
+  if (signalsAvailable()) return true;
+  if (!db?.project?.findFirst || !db?.modelProvider) return false;
+  const proj = await db.project.findFirst({
+    where: { id: projectId },
+    select: { workspaceId: true },
+  });
+  if (!proj) return false;
+  return await anySignalsAvailable(db, proj.workspaceId);
 }
 
 /**
